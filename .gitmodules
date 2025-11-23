@@ -1,0 +1,6 @@
+[submodule "ccutils"]
+	path = ccutils
+	url = ./ccutils/
+[submodule "distributed_mmio"]
+	path = distributed_mmio
+	url = ./distributed_mmio/
