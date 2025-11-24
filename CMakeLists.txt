@@ -47,7 +47,8 @@ set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
 
 # Main library
 add_library(perspire
-            src/spgemm.cu)
+            src/spgemm.cu
+            src/spgemm_numeric_kernel.cu)
 set_target_properties(perspire PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 target_link_libraries(perspire PUBLIC
                       nvshmem::nvshmem_host

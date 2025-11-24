@@ -15,12 +15,9 @@ struct DistCSR
     DistCSR(const char * fpath)
     {
 
-        int np, rank;
         MPI_Comm_size(MPI_COMM_WORLD, &np);
         MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
-        MPI_PRINT_ONCE("Starting dcoo read\n");
-        fflush(stdout);
         mmio::Matrix_Metadata * meta = new mmio::Matrix_Metadata();
         dmmio::DCOO<int, float> * dcoo = dmmio::DCOO_read<int, float>(fpath,
                                                                       np, rank,
@@ -30,34 +27,26 @@ struct DistCSR
                                                                       true, meta, 1);
         this->grid = *(dcoo->partitioning->grid);
 
-        MPI_Barrier(MPI_COMM_WORLD);
-        MPI_PRINT_ONCE("Done dcoo\n");
-        fflush(stdout);
-
-
         loc_nnz = dcoo->coo->nnz;
-
-        glob_ncols = dcoo->coo->ncols;
-
-        loc_ncols = glob_ncols;
-
         MPI_Allreduce(&loc_nnz, &glob_nnz, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 
-        while (dcoo->coo->nrows % (dcoo->partitioning->grid->col_size * dcoo->partitioning->grid->node_size ) != 0 &&
-                dcoo->coo->nrows % (dcoo->partitioning->grid->row_size ))
+        while (dcoo->coo->nrows % np)
         {
             dcoo->coo->nrows++;
         }
 
-        while (dcoo->coo->ncols % (dcoo->partitioning->grid->col_size * dcoo->partitioning->grid->node_size ) != 0 &&
-                dcoo->coo->ncols % (dcoo->partitioning->grid->row_size ))
+        while (dcoo->coo->ncols % np)
         {
             dcoo->coo->ncols++;
         }
 
         int max_dim = max(dcoo->coo->ncols, dcoo->coo->nrows);
+        dcoo->coo->nrows = max_dim;
+        dcoo->coo->ncols = max_dim;
 
         glob_nrows = dcoo->coo->nrows;
+        glob_ncols = dcoo->coo->ncols;
+        loc_ncols = glob_ncols;
 
         dcoo->coo->nrows /= (dcoo->partitioning->grid->col_size * dcoo->partitioning->grid->node_size);
         dcoo->coo->ncols /= dcoo->partitioning->grid->row_size;
@@ -72,20 +61,10 @@ struct DistCSR
 
         mmio::CSR<int, float> * loc_csr = mmio::COO2CSR(dcoo->coo);
 
-        MPI_Barrier(MPI_COMM_WORLD);
-        MPI_PRINT_ONCE("Done loc_csr\n");
-        fflush(stdout);
-
         dmmio::DCOO_destroy<int,float>(&dcoo);
-
-        MPI_Barrier(MPI_COMM_WORLD);
-        MPI_PRINT_ONCE("Done DCOO_destroy\n");
-        fflush(stdout);
 
         int max_nnz;
         MPI_Allreduce(&loc_nnz, &max_nnz, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-
-        std::cout << "loc_nrows: " << loc_nrows << std::endl;
 
         ds_rowptrs = (int*)nvshmem_malloc(sizeof(int) * (loc_nrows + 1) );
         ds_colinds = (int*)nvshmem_malloc(sizeof(int) * max_nnz);
@@ -93,16 +72,31 @@ struct DistCSR
 
         nvshmem_fence();
 
-        h2d_copy(loc_csr->row_ptr, loc_nrows + 1, ds_rowptrs);
-        h2d_copy(loc_csr->col_idx, loc_nnz, ds_colinds);
-        h2d_copy(loc_csr->val, loc_nnz, ds_vals);
+        h2d_copy(ds_rowptrs, loc_nrows + 1, loc_csr->row_ptr );
+        h2d_copy(ds_colinds, loc_nnz, loc_csr->col_idx);
+        h2d_copy(ds_vals, loc_nnz, loc_csr->val);
 
         mmio::CSR_destroy<int, float>(&loc_csr);
     }
 
 
+    void to_host(int ** h_rowptrs, int ** h_colinds, float ** h_vals)
+    {
+        *(h_rowptrs) = d2h_copy(ds_rowptrs, loc_nrows+1);
+        *(h_colinds) = d2h_copy(ds_colinds, loc_nnz);
+        *(h_vals) = d2h_copy(ds_vals, loc_nnz);
+    }
+
+
+    void print_info()
+    {
+        par_print("\tGlobal nnz: %d\n \tGlobal nrows: %d\n \tGlobal ncols: %d\n \tLocal nnz: %d\n \tLocal nrows: %d\n \tLocal ncols: %d\n", glob_nnz, glob_nrows, glob_ncols, loc_nnz, loc_nrows, loc_ncols);
+    }
+
+
     ~DistCSR()
     {
+        //TODO: uncommenting causes error -- ??
         //nvshmem_free(ds_rowptrs);
         //nvshmem_free(ds_colinds);
         //nvshmem_free(ds_vals);
@@ -121,6 +115,8 @@ struct DistCSR
     int loc_nrows;
     int loc_ncols;
 
+    int rank;
+    int np;
 
     dmmio::ProcessGrid grid;
 

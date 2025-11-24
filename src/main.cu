@@ -17,11 +17,20 @@ int main(int argc, char ** argv)
     
     MPI_Init(&argc, &argv);
 
+    int rank, np;
+    MPI_Comm_size(MPI_COMM_WORLD, &np);
+    printf("MPI Ranks: %d\n", np);
+
     nvshmemx_init_attr_t attr = NVSHMEMX_INIT_ATTR_INITIALIZER;
     MPI_Comm comm = MPI_COMM_WORLD;
     attr.mpi_comm = &comm;
 
     nvshmemx_init_attr(NVSHMEMX_INIT_WITH_MPI_COMM, &attr);
+
+    int devcount = 0;
+    cudaGetDeviceCount(&devcount);
+    printf("PE %d sees %d CUDA devices\n", nvshmem_my_pe(), devcount);
+
 
     int devid = nvshmem_team_my_pe(NVSHMEMX_TEAM_NODE);
     CUDA_CHECK(cudaSetDevice(devid));
@@ -48,14 +57,19 @@ int main(int argc, char ** argv)
     // Read in matrix
     DistCSR A(matpath.c_str());
     DistCSR B(matpath.c_str());
+    A.print_info();
+
+    std::cout << "Done IO" << std::endl;
+    MPI_Barrier(MPI_COMM_WORLD);
 
 
     MPI_Barrier(MPI_COMM_WORLD);
     MPI_PRINT_ONCE("Done with IO\n");
 
+    SpgemmOptions opts;
 
     // spgemm
-    DistCSR C = spgemm_main(A, B);
+    DistCSR C = spgemm_main(opts, A, B);
 
 
     // check correctness
