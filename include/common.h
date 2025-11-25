@@ -4,6 +4,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cusparse_v2.h>
+#include <curand_kernel.h>
 
 #include <nvshmem.h>
 #include <nvshmemx.h>
@@ -11,6 +12,7 @@
 #include <mpi.h>
 
 #include <cub/cub.cuh>
+#include <cuda/std/atomic>
 
 
 #include <vector>
@@ -71,6 +73,11 @@ void print_d_arr(T * d_arr, const uint32_t n, const char * prefix, Args... args)
     print_h_arr(h_arr, n, prefix, args...);
     free(h_arr);
 }
+
+
+
+
+
 
 // GLOBALS
 

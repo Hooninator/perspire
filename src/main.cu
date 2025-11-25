@@ -59,13 +59,6 @@ int main(int argc, char ** argv)
     DistCSR B(matpath.c_str());
     A.print_info();
 
-    std::cout << "Done IO" << std::endl;
-    MPI_Barrier(MPI_COMM_WORLD);
-
-
-    MPI_Barrier(MPI_COMM_WORLD);
-    MPI_PRINT_ONCE("Done with IO\n");
-
     SpgemmOptions opts;
 
     // spgemm

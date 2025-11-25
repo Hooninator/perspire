@@ -18,6 +18,7 @@ struct SpgemmHandle
         CUDA_FREE_SAFE(d_nnzflops);
         CUDA_FREE_SAFE(d_prods);
         CUDA_FREE_SAFE(d_doorbells);
+        CUDA_FREE_SAFE(d_nnzids);
 
 
         nvshmemx_buffer_unregister(d_B_remote_colinds);
@@ -28,6 +29,7 @@ struct SpgemmHandle
         CUDA_FREE_SAFE(d_B_remote_vals);
         CUDA_FREE_SAFE(d_B_landing_colinds);
         CUDA_FREE_SAFE(d_B_landing_vals);
+        CUDA_FREE_SAFE(d_states);
     }
 
 
@@ -36,7 +38,10 @@ struct SpgemmHandle
     size_t * d_nnzflops;
     Triple * d_prods;
 
-    int * d_doorbells;
+    cuda::std::atomic<int> * d_nnzids;
+    cuda::std::atomic<int> * d_doorbells;
+
+    int d_B_offset;
 
     int * d_B_remote_colinds;
     float * d_B_remote_vals;
@@ -44,13 +49,39 @@ struct SpgemmHandle
     int * d_B_landing_colinds;
     float * d_B_landing_vals;
 
+
+    curandState * d_states;
+
 };
 
 
 struct SpgemmOptions
 {
-    int nfetch_warps = 8;
-    int ncompute_warps = 8;
+    static constexpr int nfetch_warps = 8;
+    static constexpr int ncompute_warps = 8;
+    static constexpr int nblocks = 256;
+
+
+    __device__ inline int compute_wid(int wid)
+    {
+        return wid;
+    }
+
+    __device__ inline int fetch_wid(int wid)
+    {
+        return wid - ncompute_warps;
+    }
+
+    __device__ inline bool is_compute(int wid)
+    {
+        return wid < ncompute_warps;
+    }
+
+    __device__ inline bool is_fetch(int wid)
+    {
+        return wid >= ncompute_warps;
+    }
+
 };
 
 
@@ -60,9 +91,11 @@ struct TaskQueue
 
     TaskQueue(){}
 
-    TaskQueue(int ntasks): ntasks(ntasks), head_offset(0)
+    TaskQueue(int ntasks): ntasks(ntasks)
     {
         CUDA_CHECK(cudaMalloc(&d_tasks, sizeof(Task) * ntasks));
+        CUDA_CHECK(cudaMalloc(&d_head_offset, sizeof(int)));
+        CUDA_CHECK(cudaMemset(d_head_offset, 0, sizeof(int)));
         h_tasks = new Task[ntasks];
     }
 
@@ -76,6 +109,7 @@ struct TaskQueue
     ~TaskQueue()
     {
         CUDA_FREE_SAFE(d_tasks);
+        CUDA_FREE_SAFE(d_head_offset);
         delete[] h_tasks;
     }
 
@@ -83,7 +117,7 @@ struct TaskQueue
     int ntasks;
     Task * d_tasks;
     Task * h_tasks;
-    int head_offset;
+    int * d_head_offset;
 
 };
 

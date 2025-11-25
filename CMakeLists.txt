@@ -56,6 +56,7 @@ target_link_libraries(perspire PUBLIC
                       MPI::MPI_CXX
                       CUDA::cusparse
                       CUDA::cudart
+                      CUDA::curand
                       dmmio
                       ccutils::ccutils
                       ccutils::ccutils_cuda)

@@ -35,23 +35,30 @@ SpgemmHandle spgemm_symbolic(SpgemmOptions& opts, DistCSR& A, DistCSR& B)
 {
     SpgemmHandle handle;
 
-    CUDA_CHECK(cudaMalloc(&(handle.d_nnzflops), sizeof(size_t) * A.loc_nnz));
+    CUDA_CHECK(cudaMalloc(&(handle.d_nnzflops), sizeof(size_t) * (A.loc_nnz + 1)));
+    CUDA_CHECK(cudaMemset(handle.d_nnzflops, 0, sizeof(size_t)));
 
     // For kth nonzero in local A with colidx j, set d_nnzflops[k] = B.rowptrs[j + 1] - B.rowptrs[j]
     size_t nthreads = 256;
     size_t nblocks = (size_t)std::ceil((double)A.loc_nnz / (double)nthreads);
     symbolic_nnzflops_kernel<<<nblocks, nthreads>>>
-        (A.ds_colinds, A.loc_nnz, B.loc_nrows, B.ds_rowptrs, handle.d_nnzflops);
+        (A.ds_colinds, A.loc_nnz, B.loc_nrows, B.ds_rowptrs, handle.d_nnzflops + 1);
     CUDA_CHECK(cudaDeviceSynchronize());
 
 
     // Sum d_nnzflops to get total flops
     size_t * d_flops;
     CUDA_CHECK(cudaMalloc(&d_flops, sizeof(size_t)));
-    cub_sum(handle.d_nnzflops, d_flops, A.loc_nnz);
+    cub_sum(handle.d_nnzflops+1, d_flops, A.loc_nnz);
     CUDA_CHECK(cudaDeviceSynchronize());
     d2h_copy(&(handle.flops), 1, d_flops);
     par_print("FLOPS(C_local): %zu\n", handle.flops);
+
+
+    // Inclusive prefix sum
+    // TODO: Can remove reduce above this 
+    cub_inclusive_sum(handle.d_nnzflops+1, handle.d_nnzflops+1, A.loc_nnz);
+
 
 
     // Allocate buffer of size FLOPS
@@ -69,21 +76,30 @@ SpgemmHandle spgemm_symbolic(SpgemmOptions& opts, DistCSR& A, DistCSR& B)
     nvshmemx_buffer_register(handle.d_B_remote_colinds, sizeof(int) * max_B_nnz * opts.nfetch_warps);
     nvshmemx_buffer_register(handle.d_B_remote_vals, sizeof(float) * max_B_nnz * opts.nfetch_warps);
 
-
-    // Doobell array
-    CUDA_CHECK(cudaMalloc(&(handle.d_doorbells), sizeof(int) * opts.ncompute_warps));
+    handle.d_B_offset = max_B_nnz;
 
 
-    par_print("done symbolic\n");
+    // Doobell arrays
+    // TODO: Move these to a separate struct initialized in the numeric kernel that puts these in shared memory
+    CUDA_CHECK(cudaMalloc(&(handle.d_doorbells), sizeof(cuda::std::atomic<int>) * opts.ncompute_warps * opts.nblocks));
+    cuda::std::atomic<int> * h_doorbells = new cuda::std::atomic<int>[opts.ncompute_warps * opts.nblocks](-1);
+    h2d_copy(handle.d_doorbells, opts.ncompute_warps * opts.nblocks, h_doorbells);
+
+    CUDA_CHECK(cudaMalloc(&(handle.d_nnzids), sizeof(cuda::std::atomic<int>) * opts.ncompute_warps * opts.nblocks));
+    h2d_copy(handle.d_nnzids, opts.ncompute_warps * opts.nblocks, h_doorbells);
+
+
+    // curand states
+    CUDA_CHECK(cudaMalloc(&handle.d_states, sizeof(curandState) * opts.nfetch_warps));
+
+    delete[] h_doorbells;
+
     return handle;
 }
 
 
 TaskQueue<RowTask> spgemm_task_queue(DistCSR& A, DistCSR& B)
 {
-
-    par_print("Starting task queue\n");
-
     // Task queue
     TaskQueue<RowTask> tasks(A.loc_nrows);
 
@@ -112,12 +128,11 @@ TaskQueue<RowTask> spgemm_task_queue(DistCSR& A, DistCSR& B)
 
     tasks.sync_tasks();
 
+    par_print(BLUE "Total row tasks: %d\n" RESET, tasks.ntasks);
 
     // Cleanup
     free(h_A_rowptrs);
     free(h_A_colinds);
-
-    par_print("Done task queue\n");
 
     return tasks;
 }
@@ -130,11 +145,16 @@ void spgemm_numeric(SpgemmHandle& handle, TaskQueue<RowTask>& tasks, SpgemmOptio
     par_print("spgemm numeric\n");
 
 
-    const size_t nblocks = 1024;
-    const size_t nthreads = 1024;
+    const size_t nblocks = opts.nblocks; //TODO: Tune
+    const size_t nthreads = 32 * opts.ncompute_warps + 32 * opts.nfetch_warps;
+    
+    assert(nthreads/32 == opts.ncompute_warps + opts.nfetch_warps);
+    assert(nthreads <= 1024);
 
-    spgemm_numeric_kernel<<<nblocks, nthreads>>>(handle, opts, A, B);
+    spgemm_numeric_kernel<<<nblocks, nthreads>>>(handle, tasks, opts, A, B);
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    par_print("Done numeric\n");
 }
 
 
