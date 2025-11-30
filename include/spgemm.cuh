@@ -10,7 +10,7 @@ struct SpgemmOptions
 {
     static constexpr int nfetch_warps = 8;
     static constexpr int ncompute_warps = 8;
-    static constexpr int nblocks = 1;
+    static constexpr int nblocks = 128;
     static constexpr int smem_doorbell_size = 1<<10;
 
 

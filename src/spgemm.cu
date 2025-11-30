@@ -6,6 +6,8 @@
 #include <thrust/reduce.h>
 #include <thrust/execution_policy.h>
 #include <thrust/functional.h>
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/iterator/counting_iterator.h>
 
 
 namespace perspire
@@ -73,13 +75,13 @@ SpgemmHandle spgemm_symbolic(SpgemmOptions& opts, DistCSR& A, DistCSR& B)
     // B_remote, B_landing
     int max_B_nnz;
     MPI_Allreduce(&B.loc_nnz, &max_B_nnz, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    CUDA_CHECK(cudaMalloc(&handle.d_B_remote_colinds, sizeof(int) * max_B_nnz * opts.nfetch_warps));
-    CUDA_CHECK(cudaMalloc(&handle.d_B_remote_vals, sizeof(float) * max_B_nnz * opts.nfetch_warps));
-    CUDA_CHECK(cudaMalloc(&handle.d_B_landing_colinds, sizeof(int) * max_B_nnz * opts.ncompute_warps));
-    CUDA_CHECK(cudaMalloc(&handle.d_B_landing_vals, sizeof(float) * max_B_nnz * opts.ncompute_warps));
+    CUDA_CHECK(cudaMalloc(&handle.d_B_remote_colinds, sizeof(int) * max_B_nnz * opts.nfetch_warps * opts.nblocks));
+    CUDA_CHECK(cudaMalloc(&handle.d_B_remote_vals, sizeof(float) * max_B_nnz * opts.nfetch_warps * opts.nblocks));
+    CUDA_CHECK(cudaMalloc(&handle.d_B_landing_colinds, sizeof(int) * max_B_nnz * opts.ncompute_warps * opts.nblocks));
+    CUDA_CHECK(cudaMalloc(&handle.d_B_landing_vals, sizeof(float) * max_B_nnz * opts.ncompute_warps * opts.nblocks));
 
-    nvshmemx_buffer_register(handle.d_B_remote_colinds, sizeof(int) * max_B_nnz * opts.nfetch_warps);
-    nvshmemx_buffer_register(handle.d_B_remote_vals, sizeof(float) * max_B_nnz * opts.nfetch_warps);
+    nvshmemx_buffer_register(handle.d_B_remote_colinds, sizeof(int) * max_B_nnz * opts.nfetch_warps * opts.nblocks);
+    nvshmemx_buffer_register(handle.d_B_remote_vals, sizeof(float) * max_B_nnz * opts.nfetch_warps * opts.nblocks);
 
     handle.d_B_offset = max_B_nnz;
 
@@ -184,50 +186,61 @@ struct TripleComparator
 };
 
 
-// Key type for reduce_by_key
-struct RowColKey
-{
-    int row;
-    int col;
-
-    __host__ __device__
-    RowColKey() : row(0), col(0) {}
-
-    __host__ __device__
-    RowColKey(int r, int c) : row(r), col(c) {}
-
-    __host__ __device__
-    bool operator==(const RowColKey& other) const
-    {
-        return row == other.row && col == other.col;
-    }
-};
-
-
-// Kernel to extract keys and values from Triple array
-__global__ void extract_keys_values_kernel(const Triple* d_triples, RowColKey* d_keys,
-                                           float* d_vals, size_t n)
+// Kernel to identify segment heads and sum segments in-place
+__global__ void identify_unique_kernel(Triple* __restrict__ d_triples,
+                                       int* __restrict__ d_head_flags,
+                                       size_t n)
 {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid < n)
+    if (tid >= n) return;
+
+    if (tid == 0)
     {
-        d_keys[tid].row = d_triples[tid].row;
-        d_keys[tid].col = d_triples[tid].col;
-        d_vals[tid] = d_triples[tid].val;
+        d_head_flags[0] = 1;  // First element is always a head
+        return;
+    }
+
+    const Triple& curr = d_triples[tid];
+    const Triple& prev = d_triples[tid - 1];
+
+    // Mark as head if (row, col) differs from previous
+    if (curr.row != prev.row || curr.col != prev.col)
+    {
+        d_head_flags[tid] = 1;
+    }
+    else
+    {
+        d_head_flags[tid] = 0;
+        // Sum value into the head of this segment using atomics
+        // We'll find the head position after prefix sum
     }
 }
 
 
-// Kernel to combine keys and values back into Triples
-__global__ void combine_to_triples_kernel(const RowColKey* d_keys, const float* d_vals,
-                                          Triple* d_triples, size_t n)
+// Kernel to sum values within segments and compact
+__global__ void sum_and_compact_kernel(const Triple* __restrict__ d_sorted,
+                                       Triple* __restrict__ d_output,
+                                       const int* __restrict__ d_head_flags,
+                                       const int* __restrict__ d_segment_ids,
+                                       size_t n)
 {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid < n)
+    if (tid >= n) return;
+
+    // Segment IDs from inclusive scan are 1-based, convert to 0-based
+    int seg_id = d_segment_ids[tid] - 1;
+
+    if (d_head_flags[tid])
     {
-        d_triples[tid].row = d_keys[tid].row;
-        d_triples[tid].col = d_keys[tid].col;
-        d_triples[tid].val = d_vals[tid];
+        // This is a segment head - write to output
+        d_output[seg_id].row = d_sorted[tid].row;
+        d_output[seg_id].col = d_sorted[tid].col;
+        d_output[seg_id].val = d_sorted[tid].val;
+    }
+    else
+    {
+        // This is part of a segment - add value to the head
+        atomicAdd(&(d_output[seg_id].val), d_sorted[tid].val);
     }
 }
 
@@ -240,59 +253,44 @@ COO spgemm_merge(SpgemmHandle& handle, DistCSR& A, DistCSR& B)
         return COO(nullptr, 0, A.loc_nrows, B.loc_ncols);
     }
 
-    // Step 1: Sort triples by (row, col) using thrust
+    // Step 1: Sort triples by (row, col) using thrust (in-place)
     thrust::device_ptr<Triple> d_triples_ptr(handle.d_prods);
     thrust::sort(thrust::device, d_triples_ptr, d_triples_ptr + handle.flops, TripleComparator());
 
-
-    // Step 2: Extract keys and values into separate arrays
-    RowColKey* d_keys_in;
-    float* d_vals_in;
-    CUDA_CHECK(cudaMalloc(&d_keys_in, sizeof(RowColKey) * handle.flops));
-    CUDA_CHECK(cudaMalloc(&d_vals_in, sizeof(float) * handle.flops));
+    // Step 2: Identify segment heads (unique (row,col) pairs)
+    int* d_head_flags;
+    CUDA_CHECK(cudaMalloc(&d_head_flags, sizeof(int) * handle.flops));
 
     size_t nthreads = 256;
     size_t nblocks = (handle.flops + nthreads - 1) / nthreads;
-    extract_keys_values_kernel<<<nblocks, nthreads>>>(handle.d_prods, d_keys_in, d_vals_in, handle.flops);
+    identify_unique_kernel<<<nblocks, nthreads>>>(handle.d_prods, d_head_flags, handle.flops);
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    // Step 3: Compute segment IDs via inclusive scan
+    int* d_segment_ids;
+    CUDA_CHECK(cudaMalloc(&d_segment_ids, sizeof(int) * handle.flops));
+    cub_inclusive_sum(d_head_flags, d_segment_ids, handle.flops);
 
-    // Step 3: Allocate output arrays for reduce_by_key
-    RowColKey* d_keys_out;
-    float* d_vals_out;
-    CUDA_CHECK(cudaMalloc(&d_keys_out, sizeof(RowColKey) * handle.flops));
-    CUDA_CHECK(cudaMalloc(&d_vals_out, sizeof(float) * handle.flops));
+    // Get final NNZ (last segment ID, need to adjust for 0-based indexing)
+    int nnz;
+    CUDA_CHECK(cudaMemcpy(&nnz, d_segment_ids + handle.flops - 1, sizeof(int), cudaMemcpyDeviceToHost));
 
+    // Step 4: Allocate temporary output (reuse d_prods after)
+    Triple* d_output_temp;
+    CUDA_CHECK(cudaMalloc(&d_output_temp, sizeof(Triple) * nnz));
+    CUDA_CHECK(cudaMemset(d_output_temp, 0, sizeof(Triple) * nnz));
 
-    // Step 4: Use thrust::reduce_by_key to merge duplicates
-    thrust::device_ptr<RowColKey> keys_in_ptr(d_keys_in);
-    thrust::device_ptr<float> vals_in_ptr(d_vals_in);
-    thrust::device_ptr<RowColKey> keys_out_ptr(d_keys_out);
-    thrust::device_ptr<float> vals_out_ptr(d_vals_out);
-
-    auto end_pair = thrust::reduce_by_key(
-        thrust::device,
-        keys_in_ptr, keys_in_ptr + handle.flops,
-        vals_in_ptr,
-        keys_out_ptr,
-        vals_out_ptr,
-        thrust::equal_to<RowColKey>(),
-        thrust::plus<float>()
-    );
-
-    size_t nnz = end_pair.first - keys_out_ptr;
-
-    // Step 5: Combine keys and values back into Triple array
-    // Reuse handle.d_prods for the output
-    nblocks = (nnz + nthreads - 1) / nthreads;
-    combine_to_triples_kernel<<<nblocks, nthreads>>>(d_keys_out, d_vals_out, handle.d_prods, nnz);
+    // Step 5: Adjust segment IDs to be 0-based and sum values within each segment
+    sum_and_compact_kernel<<<nblocks, nthreads>>>(handle.d_prods, d_output_temp, d_head_flags, d_segment_ids, handle.flops);
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    // Step 6: Copy compacted result back to d_prods
+    CUDA_CHECK(cudaMemcpy(handle.d_prods, d_output_temp, sizeof(Triple) * nnz, cudaMemcpyDeviceToDevice));
 
     // Clean up temporary arrays
-    CUDA_FREE_SAFE(d_keys_in);
-    CUDA_FREE_SAFE(d_vals_in);
-    CUDA_FREE_SAFE(d_keys_out);
-    CUDA_FREE_SAFE(d_vals_out);
+    CUDA_FREE_SAFE(d_head_flags);
+    CUDA_FREE_SAFE(d_segment_ids);
+    CUDA_FREE_SAFE(d_output_temp);
 
     // Transfer ownership of d_prods to COO
     Triple* result_triples = handle.d_prods;

@@ -14,7 +14,7 @@ __device__ void nnz_mult(SpgemmHandle& handle, SpgemmOptions& opts, DistCSR& A, 
     const uint64_t tid = tid_1d();
     const uint16_t wid = wid_1d();
     const uint8_t lid = lid_1d();
-    size_t offset = handle.d_B_offset * opts.compute_wid(wid);
+    size_t offset = handle.d_B_offset * opts.compute_wid(wid) + (handle.d_B_offset * opts.ncompute_warps * blockIdx.x);
 
     size_t start_idx = handle.d_nnzflops[nnz_idx];
     size_t end_idx = handle.d_nnzflops[nnz_idx + 1];
@@ -189,21 +189,22 @@ __device__ void process_fetch_task(SpgemmHandle& handle, FetchTask& fetch_task, 
     }
     __syncwarp();
 
-    size_t offset = handle.d_B_offset * id[fid];
+    size_t landing_offset = handle.d_B_offset * id[fid] + (handle.d_B_offset * opts.ncompute_warps * blockIdx.x);
+    size_t remote_offset = handle.d_B_offset * fid + (handle.d_B_offset * opts.nfetch_warps * blockIdx.x);
 
 
     // One-sided get into remote buffers
 #ifndef SKIP_THINGS
-    nvshmemx_int_get_warp(handle.d_B_remote_colinds + offset, B.ds_colinds + start, total_nnz, target_pe);
-    nvshmemx_float_get_warp(handle.d_B_remote_vals + offset, B.ds_vals + start, total_nnz, target_pe);
+    nvshmemx_int_get_warp(handle.d_B_remote_colinds + remote_offset, B.ds_colinds + start, total_nnz, target_pe);
+    nvshmemx_float_get_warp(handle.d_B_remote_vals + remote_offset, B.ds_vals + start, total_nnz, target_pe);
     __syncwarp();
 
 
     // Copy into landing zone
     for (size_t i=lid; i<total_nnz; i += warpSize)
     {
-        handle.d_B_landing_colinds[i + offset] = handle.d_B_remote_colinds[i + offset];
-        handle.d_B_landing_vals[i + offset] = handle.d_B_remote_vals[i + offset];
+        handle.d_B_landing_colinds[i + landing_offset] = handle.d_B_remote_colinds[i + remote_offset];
+        handle.d_B_landing_vals[i + landing_offset] = handle.d_B_remote_vals[i + remote_offset];
     }
     
 #endif
@@ -424,12 +425,14 @@ __global__ void spgemm_numeric_kernel(SpgemmHandle * handle, TaskQueue<RowTask> 
         process_row_task(my_row_task, *handle, *tasks, *opts, *A, *B);
         __syncthreads();
 
+
 #ifdef DEBUG_MAIN
         if (threadIdx.x==0)
         {
             printf("Block %d done task %d\n", blockIdx.x, queue_head);
         }
 #endif
+
 
         // Thread 0 claims the next row task
         if (threadIdx.x==0)
