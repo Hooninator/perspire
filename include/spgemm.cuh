@@ -6,60 +6,12 @@
 namespace perspire
 {
 
-
-struct SpgemmHandle
-{
-
-    SpgemmHandle(){}
-
-
-    ~SpgemmHandle()
-    {
-        CUDA_FREE_SAFE(d_nnzflops);
-        CUDA_FREE_SAFE(d_prods);
-        CUDA_FREE_SAFE(d_doorbells);
-        CUDA_FREE_SAFE(d_nnzids);
-
-
-        nvshmemx_buffer_unregister(d_B_remote_colinds);
-        nvshmemx_buffer_unregister(d_B_remote_vals);
-
-
-        CUDA_FREE_SAFE(d_B_remote_colinds);
-        CUDA_FREE_SAFE(d_B_remote_vals);
-        CUDA_FREE_SAFE(d_B_landing_colinds);
-        CUDA_FREE_SAFE(d_B_landing_vals);
-        CUDA_FREE_SAFE(d_states);
-    }
-
-
-    size_t flops;
-
-    size_t * d_nnzflops;
-    Triple * d_prods;
-
-    cuda::std::atomic<int> * d_nnzids;
-    cuda::std::atomic<int> * d_doorbells;
-
-    int d_B_offset;
-
-    int * d_B_remote_colinds;
-    float * d_B_remote_vals;
-
-    int * d_B_landing_colinds;
-    float * d_B_landing_vals;
-
-
-    curandState * d_states;
-
-};
-
-
 struct SpgemmOptions
 {
     static constexpr int nfetch_warps = 8;
     static constexpr int ncompute_warps = 8;
-    static constexpr int nblocks = 256;
+    static constexpr int nblocks = 1;
+    static constexpr int smem_doorbell_size = 1<<10;
 
 
     __device__ inline int compute_wid(int wid)
@@ -83,6 +35,79 @@ struct SpgemmOptions
     }
 
 };
+
+
+struct SmemDoorbells
+{
+    using Doorbell = cuda::std::atomic<int>;
+    Doorbell * nnzids;
+    Doorbell * doorbells;
+    uint8_t * storage;
+    SpgemmOptions * opts;
+
+
+    __device__ SmemDoorbells(uint8_t * storage, SpgemmOptions * opts):
+        storage(storage), opts(opts)
+    {
+        assert( (sizeof(Doorbell) * (opts->ncompute_warps) * 2) <= opts->smem_doorbell_size);
+        nnzids = (Doorbell*)storage;
+        doorbells = ((Doorbell*)storage) + opts->ncompute_warps;
+    }
+
+
+};
+
+
+struct SpgemmHandle
+{
+
+    SpgemmHandle(){}
+
+
+    ~SpgemmHandle()
+    {
+        CUDA_FREE_SAFE(d_nnzflops);
+        CUDA_FREE_SAFE(d_prods);
+        CUDA_FREE_SAFE(d_doorbells);
+        CUDA_FREE_SAFE(d_nnzids);
+
+
+        //nvshmemx_buffer_unregister(d_B_remote_colinds);
+        //nvshmemx_buffer_unregister(d_B_remote_vals);
+
+
+        CUDA_FREE_SAFE(d_B_remote_colinds);
+        CUDA_FREE_SAFE(d_B_remote_vals);
+        CUDA_FREE_SAFE(d_B_landing_colinds);
+        CUDA_FREE_SAFE(d_B_landing_vals);
+        CUDA_FREE_SAFE(d_states);
+    }
+
+
+
+    size_t flops;
+
+    size_t * d_nnzflops;
+    Triple * d_prods;
+
+    SmemDoorbells * doorbells;
+
+    cuda::std::atomic<int> * d_nnzids;
+    cuda::std::atomic<int> * d_doorbells;
+
+    int d_B_offset;
+
+    int * d_B_remote_colinds;
+    float * d_B_remote_vals;
+
+    int * d_B_landing_colinds;
+    float * d_B_landing_vals;
+
+
+    curandState * d_states;
+
+};
+
 
 
 template <typename Task>
@@ -144,6 +169,8 @@ struct RowTask
 };
 
 
+
+COO spgemm_merge(SpgemmHandle& handle, DistCSR& A, DistCSR& B);
 
 DistCSR spgemm_main(SpgemmOptions& opts, DistCSR& A, DistCSR& B);
 

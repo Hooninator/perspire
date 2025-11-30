@@ -1,6 +1,11 @@
 
 #include "cub_wrappers.cuh"
 #include "spgemm_numeric_kernel.cuh"
+#include <thrust/device_ptr.h>
+#include <thrust/sort.h>
+#include <thrust/reduce.h>
+#include <thrust/execution_policy.h>
+#include <thrust/functional.h>
 
 
 namespace perspire
@@ -142,8 +147,6 @@ TaskQueue<RowTask> spgemm_task_queue(DistCSR& A, DistCSR& B)
 void spgemm_numeric(SpgemmHandle& handle, TaskQueue<RowTask>& tasks, SpgemmOptions& opts, DistCSR& A, DistCSR& B)
 {
 
-    par_print("spgemm numeric\n");
-
 
     const size_t nblocks = opts.nblocks; //TODO: Tune
     const size_t nthreads = 32 * opts.ncompute_warps + 32 * opts.nfetch_warps;
@@ -151,15 +154,150 @@ void spgemm_numeric(SpgemmHandle& handle, TaskQueue<RowTask>& tasks, SpgemmOptio
     assert(nthreads/32 == opts.ncompute_warps + opts.nfetch_warps);
     assert(nthreads <= 1024);
 
-    spgemm_numeric_kernel<<<nblocks, nthreads>>>(handle, tasks, opts, A, B);
+    SpgemmHandle * d_handle = h2d_copy(&handle, 1);
+    TaskQueue<RowTask> * d_tasks = h2d_copy(&tasks, 1);
+    SpgemmOptions * d_opts = h2d_copy(&opts, 1);
+    DistCSR * d_A = h2d_copy(&A, 1);
+    DistCSR * d_B = h2d_copy(&B, 1);
+
+    spgemm_numeric_kernel<<<nblocks, nthreads>>>(d_handle, d_tasks, d_opts, d_A, d_B);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    par_print("Done numeric\n");
+    CUDA_FREE_SAFE(d_handle);
+    CUDA_FREE_SAFE(d_tasks);
+    CUDA_FREE_SAFE(d_opts);
+    CUDA_FREE_SAFE(d_A);
+    CUDA_FREE_SAFE(d_B);
+
 }
 
 
-COO spgemm_merge(SpgemmHandle& handle)
+// Comparator for sorting Triples by (row, col)
+struct TripleComparator
 {
+    __host__ __device__
+    bool operator()(const Triple& a, const Triple& b) const
+    {
+        if (a.row != b.row) return a.row < b.row;
+        return a.col < b.col;
+    }
+};
+
+
+// Key type for reduce_by_key
+struct RowColKey
+{
+    int row;
+    int col;
+
+    __host__ __device__
+    RowColKey() : row(0), col(0) {}
+
+    __host__ __device__
+    RowColKey(int r, int c) : row(r), col(c) {}
+
+    __host__ __device__
+    bool operator==(const RowColKey& other) const
+    {
+        return row == other.row && col == other.col;
+    }
+};
+
+
+// Kernel to extract keys and values from Triple array
+__global__ void extract_keys_values_kernel(const Triple* d_triples, RowColKey* d_keys,
+                                           float* d_vals, size_t n)
+{
+    size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n)
+    {
+        d_keys[tid].row = d_triples[tid].row;
+        d_keys[tid].col = d_triples[tid].col;
+        d_vals[tid] = d_triples[tid].val;
+    }
+}
+
+
+// Kernel to combine keys and values back into Triples
+__global__ void combine_to_triples_kernel(const RowColKey* d_keys, const float* d_vals,
+                                          Triple* d_triples, size_t n)
+{
+    size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n)
+    {
+        d_triples[tid].row = d_keys[tid].row;
+        d_triples[tid].col = d_keys[tid].col;
+        d_triples[tid].val = d_vals[tid];
+    }
+}
+
+
+COO spgemm_merge(SpgemmHandle& handle, DistCSR& A, DistCSR& B)
+{
+    // Handle empty case
+    if (handle.flops == 0)
+    {
+        return COO(nullptr, 0, A.loc_nrows, B.loc_ncols);
+    }
+
+    // Step 1: Sort triples by (row, col) using thrust
+    thrust::device_ptr<Triple> d_triples_ptr(handle.d_prods);
+    thrust::sort(thrust::device, d_triples_ptr, d_triples_ptr + handle.flops, TripleComparator());
+
+
+    // Step 2: Extract keys and values into separate arrays
+    RowColKey* d_keys_in;
+    float* d_vals_in;
+    CUDA_CHECK(cudaMalloc(&d_keys_in, sizeof(RowColKey) * handle.flops));
+    CUDA_CHECK(cudaMalloc(&d_vals_in, sizeof(float) * handle.flops));
+
+    size_t nthreads = 256;
+    size_t nblocks = (handle.flops + nthreads - 1) / nthreads;
+    extract_keys_values_kernel<<<nblocks, nthreads>>>(handle.d_prods, d_keys_in, d_vals_in, handle.flops);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+
+    // Step 3: Allocate output arrays for reduce_by_key
+    RowColKey* d_keys_out;
+    float* d_vals_out;
+    CUDA_CHECK(cudaMalloc(&d_keys_out, sizeof(RowColKey) * handle.flops));
+    CUDA_CHECK(cudaMalloc(&d_vals_out, sizeof(float) * handle.flops));
+
+
+    // Step 4: Use thrust::reduce_by_key to merge duplicates
+    thrust::device_ptr<RowColKey> keys_in_ptr(d_keys_in);
+    thrust::device_ptr<float> vals_in_ptr(d_vals_in);
+    thrust::device_ptr<RowColKey> keys_out_ptr(d_keys_out);
+    thrust::device_ptr<float> vals_out_ptr(d_vals_out);
+
+    auto end_pair = thrust::reduce_by_key(
+        thrust::device,
+        keys_in_ptr, keys_in_ptr + handle.flops,
+        vals_in_ptr,
+        keys_out_ptr,
+        vals_out_ptr,
+        thrust::equal_to<RowColKey>(),
+        thrust::plus<float>()
+    );
+
+    size_t nnz = end_pair.first - keys_out_ptr;
+
+    // Step 5: Combine keys and values back into Triple array
+    // Reuse handle.d_prods for the output
+    nblocks = (nnz + nthreads - 1) / nthreads;
+    combine_to_triples_kernel<<<nblocks, nthreads>>>(d_keys_out, d_vals_out, handle.d_prods, nnz);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    // Clean up temporary arrays
+    CUDA_FREE_SAFE(d_keys_in);
+    CUDA_FREE_SAFE(d_vals_in);
+    CUDA_FREE_SAFE(d_keys_out);
+    CUDA_FREE_SAFE(d_vals_out);
+
+    // Transfer ownership of d_prods to COO
+    Triple* result_triples = handle.d_prods;
+
+    return COO(result_triples, nnz, A.loc_nrows, B.loc_ncols);
 }
 
 
@@ -177,12 +315,29 @@ DistCSR spgemm_main(SpgemmOptions& opts, DistCSR& A, DistCSR& B)
     // persistent numeric kernel
     spgemm_numeric(handle, tasks, opts, A, B);
 
+    COO C_prods(handle.d_prods, handle.flops, A.loc_nrows, B.loc_ncols);
+    C_prods.dump("prods");
 
     // merge
-    COO C_coo = spgemm_merge(handle);
+    COO C_coo = spgemm_merge(handle, A, B);
+    C_coo.dump("output");
+
+    int nnz_global;
+    MPI_Allreduce(&(C_coo.nnz), &nnz_global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+
+    if (rank==0)
+    {
+        printf("NNZ C: %d\n", nnz_global);
+        fflush(stdout);
+    }
 
 
     // convert to CSR, return
+    return DistCSR();
 }
 
 

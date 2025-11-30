@@ -68,6 +68,7 @@ int main(int argc, char ** argv)
     // check correctness
 
 
+    MPI_PRINT_ONCE("Done\n");
     nvshmem_finalize();
     MPI_Finalize();
 

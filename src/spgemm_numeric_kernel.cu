@@ -14,6 +14,7 @@ __device__ void nnz_mult(SpgemmHandle& handle, SpgemmOptions& opts, DistCSR& A, 
     const uint64_t tid = tid_1d();
     const uint16_t wid = wid_1d();
     const uint8_t lid = lid_1d();
+    size_t offset = handle.d_B_offset * opts.compute_wid(wid);
 
     size_t start_idx = handle.d_nnzflops[nnz_idx];
     size_t end_idx = handle.d_nnzflops[nnz_idx + 1];
@@ -24,8 +25,11 @@ __device__ void nnz_mult(SpgemmHandle& handle, SpgemmOptions& opts, DistCSR& A, 
     for (size_t i=lid; i<row_nnz; i += warpSize)
     {
         handle.d_prods[i + start_idx].row = rowidx;
-        handle.d_prods[i + start_idx].col = handle.d_B_landing_colinds[i];
-        handle.d_prods[i + start_idx].val = A_val * handle.d_B_landing_vals[i];
+        handle.d_prods[i + start_idx].col = handle.d_B_landing_colinds[i + offset];
+        handle.d_prods[i + start_idx].val = A_val * handle.d_B_landing_vals[i + offset];
+#ifdef DEBUG
+        printf("%f x %f = %f\n", A_val, handle.d_B_landing_vals[i], A_val * handle.d_B_landing_vals[i]);
+#endif
     }
 
     __syncwarp();
@@ -37,17 +41,19 @@ __device__ void compute_warp_main(SpgemmHandle& handle, SpgemmOptions& opts, Dis
     const uint64_t tid = tid_1d();
     const uint16_t wid = wid_1d();
     const uint8_t lid = lid_1d();
-    size_t doorbells_offset = blockIdx.x * opts.ncompute_warps;
+    size_t doorbells_offset = 0;
+    SmemDoorbells * doorbells = handle.doorbells;
 
     assert(wid < opts.ncompute_warps);
 
-    cuda::std::atomic<int> * my_doorbell = handle.d_doorbells + wid + doorbells_offset;
-    cuda::std::atomic<int> * my_nnzid = handle.d_nnzids + wid + doorbells_offset;
+    cuda::std::atomic<int> * my_doorbell = doorbells->doorbells + wid + doorbells_offset;
+    cuda::std::atomic<int> * my_nnzid = doorbells->nnzids + wid + doorbells_offset;
 
 
     __shared__ int nnz_idx[opts.ncompute_warps];
     __shared__ int warp_done[opts.ncompute_warps];
     __syncwarp();
+
 
     while (true)
     {
@@ -83,7 +89,7 @@ __device__ void compute_warp_main(SpgemmHandle& handle, SpgemmOptions& opts, Dis
         }
 #endif
 
-        assert(nnz_idx >= 0);
+        assert(nnz_idx[wid] >= 0 && nnz_idx[wid] < A.loc_nnz);
 
         // Process compute task
 #ifndef SKIP_THINGS
@@ -135,7 +141,8 @@ __device__ void process_fetch_task(SpgemmHandle& handle, FetchTask& fetch_task, 
     const uint8_t lid = lid_1d();
     const int fid = opts.fetch_wid(wid);
     int nnz_idx = fetch_task.nnz_idx;
-    size_t doorbells_offset = blockIdx.x * opts.ncompute_warps;
+    size_t doorbells_offset = 0;
+    SmemDoorbells * doorbells = handle.doorbells;
 
 
 
@@ -172,7 +179,7 @@ __device__ void process_fetch_task(SpgemmHandle& handle, FetchTask& fetch_task, 
         while (!done)
         {
             local_id = (local_id + 1) % opts.ncompute_warps;
-            done = handle.d_nnzids[local_id + doorbells_offset].compare_exchange_strong(negone, nnz_idx);
+            done = doorbells->nnzids[local_id + doorbells_offset].compare_exchange_strong(negone, nnz_idx);
             negone = -1;
         }
 #ifdef DEBUG
@@ -206,8 +213,8 @@ __device__ void process_fetch_task(SpgemmHandle& handle, FetchTask& fetch_task, 
     // Signal doorbell
     if (lid==0)
     {
-        handle.d_doorbells[id[fid] + doorbells_offset].store(1);
-        handle.d_doorbells[id[fid] + doorbells_offset].notify_all();
+        doorbells->doorbells[id[fid] + doorbells_offset].store(1);
+        doorbells->doorbells[id[fid] + doorbells_offset].notify_all();
     }
 
     __syncwarp();
@@ -274,7 +281,8 @@ __device__ void process_row_task(RowTask& row_task, SpgemmHandle& handle, TaskQu
     int row_nnz = row_task.row_nnz;
     int ntasks = row_task.fetch_tasks->ntasks;
     TaskQueue<FetchTask> * my_fetch_tasks;
-    size_t doorbells_offset = blockIdx.x * opts.ncompute_warps;
+    size_t doorbells_offset = 0;
+    SmemDoorbells * doorbells = handle.doorbells;
     
     if (ntasks == 0)
     {
@@ -289,8 +297,8 @@ __device__ void process_row_task(RowTask& row_task, SpgemmHandle& handle, TaskQu
 
         if (lid==0)
         {
-            handle.d_nnzids[wid + doorbells_offset].store(-1);
-            handle.d_doorbells[wid + doorbells_offset].store(-1);
+            doorbells->nnzids[wid + doorbells_offset].store(-1);
+            doorbells->doorbells[wid + doorbells_offset].store(-1);
         }
 
     }
@@ -355,8 +363,8 @@ __device__ void process_row_task(RowTask& row_task, SpgemmHandle& handle, TaskQu
         {
             for (int i=0; i<opts.ncompute_warps; i++)
             {
-                handle.d_doorbells[i + doorbells_offset].store(1);
-                handle.d_doorbells[i + doorbells_offset].notify_all();
+                doorbells->doorbells[i + doorbells_offset].store(1);
+                doorbells->doorbells[i + doorbells_offset].notify_all();
             }
         }
     }
@@ -368,7 +376,7 @@ __device__ void process_row_task(RowTask& row_task, SpgemmHandle& handle, TaskQu
 
 
 
-__global__ void spgemm_numeric_kernel(SpgemmHandle handle, TaskQueue<RowTask> tasks, SpgemmOptions opts, DistCSR A, DistCSR B)
+__global__ void spgemm_numeric_kernel(SpgemmHandle * handle, TaskQueue<RowTask> * tasks, SpgemmOptions * opts, DistCSR * A, DistCSR * B)
 {
     // Bookkeeping
     const uint64_t tid = tid_1d();
@@ -376,8 +384,14 @@ __global__ void spgemm_numeric_kernel(SpgemmHandle handle, TaskQueue<RowTask> ta
     const uint8_t lid = lid_1d();
 
 
+    // Doorbells in shared memory
+    __shared__ uint8_t smem[opts->smem_doorbell_size];
+    SmemDoorbells doorbells(smem, opts);
+    handle->doorbells = &doorbells;
+
+
     int new_queue_head;
-    int total_tasks = tasks.ntasks;
+    int total_tasks = tasks->ntasks;
     __shared__ RowTask my_row_task;
     __shared__ int queue_head;
     __syncthreads();
@@ -385,7 +399,7 @@ __global__ void spgemm_numeric_kernel(SpgemmHandle handle, TaskQueue<RowTask> ta
     // Claim first row task
     if (threadIdx.x==0)
     {
-        int old_queue_head = claim_task(&tasks);
+        int old_queue_head = claim_task(tasks);
         queue_head = old_queue_head;
     }
     __syncthreads();
@@ -395,7 +409,7 @@ __global__ void spgemm_numeric_kernel(SpgemmHandle handle, TaskQueue<RowTask> ta
     while (queue_head < total_tasks)
     {
 
-        my_row_task = tasks.d_tasks[queue_head];
+        my_row_task = tasks->d_tasks[queue_head];
         __syncthreads();
 
 
@@ -407,7 +421,7 @@ __global__ void spgemm_numeric_kernel(SpgemmHandle handle, TaskQueue<RowTask> ta
 #endif
 
         
-        process_row_task(my_row_task, handle, tasks, opts, A, B);
+        process_row_task(my_row_task, *handle, *tasks, *opts, *A, *B);
         __syncthreads();
 
 #ifdef DEBUG_MAIN
@@ -420,7 +434,7 @@ __global__ void spgemm_numeric_kernel(SpgemmHandle handle, TaskQueue<RowTask> ta
         // Thread 0 claims the next row task
         if (threadIdx.x==0)
         {
-            int old_queue_head = claim_task(&tasks);
+            int old_queue_head = claim_task(tasks);
             queue_head = old_queue_head;
         }
         __syncthreads();

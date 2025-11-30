@@ -11,6 +11,7 @@ namespace perspire
 
 struct DistCSR
 {
+    DistCSR(){}
 
     DistCSR(const char * fpath)
     {
@@ -75,6 +76,7 @@ struct DistCSR
         h2d_copy(ds_rowptrs, loc_nrows + 1, loc_csr->row_ptr );
         h2d_copy(ds_colinds, loc_nnz, loc_csr->col_idx);
         h2d_copy(ds_vals, loc_nnz, loc_csr->val);
+
 
         mmio::CSR_destroy<int, float>(&loc_csr);
     }

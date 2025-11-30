@@ -44,7 +44,7 @@ void par_print(const char * str, Args... args)
     fprintf(stdout, str, args...);
     fprintf(stdout, "----------------\n");
     fflush(stdout);
-    sleep(2);
+    sleep(0.1);
     fflush(stdout);
     MPI_Barrier(MPI_COMM_WORLD);
 }
