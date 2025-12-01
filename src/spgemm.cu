@@ -135,8 +135,6 @@ TaskQueue<RowTask> spgemm_task_queue(DistCSR& A, DistCSR& B)
 
     tasks.sync_tasks();
 
-    par_print(BLUE "Total row tasks: %d\n" RESET, tasks.ntasks);
-
     // Cleanup
     free(h_A_rowptrs);
     free(h_A_colinds);
@@ -302,23 +300,36 @@ COO spgemm_merge(SpgemmHandle& handle, DistCSR& A, DistCSR& B)
 DistCSR spgemm_main(SpgemmOptions& opts, DistCSR& A, DistCSR& B)
 {
 
+    CPU_TIMER_DEF(symbolic);
+    CPU_TIMER_DEF(task_queue);
+    CPU_TIMER_DEF(numeric);
+    CPU_TIMER_DEF(merge);
+
     // symbolic
+    CPU_TIMER_START(symbolic);
     SpgemmHandle handle = spgemm_symbolic(opts, A, B);
+    CPU_TIMER_STOP(symbolic);
     
 
     // Task queue
+    CPU_TIMER_START(task_queue);
     TaskQueue<RowTask> tasks = spgemm_task_queue(A, B);
+    CPU_TIMER_STOP(task_queue);
 
 
     // persistent numeric kernel
+    CPU_TIMER_START(numeric);
     spgemm_numeric(handle, tasks, opts, A, B);
+    CPU_TIMER_STOP(numeric);
 
-    COO C_prods(handle.d_prods, handle.flops, A.loc_nrows, B.loc_ncols);
-    C_prods.dump("prods");
+    //COO C_prods(handle.d_prods, handle.flops, A.loc_nrows, B.loc_ncols);
+    //C_prods.dump("prods");
 
     // merge
+    CPU_TIMER_START(merge);
     COO C_coo = spgemm_merge(handle, A, B);
-    C_coo.dump("output");
+    CPU_TIMER_STOP(merge);
+    //C_coo.dump("output");
 
     int nnz_global;
     MPI_Allreduce(&(C_coo.nnz), &nnz_global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -333,6 +344,13 @@ DistCSR spgemm_main(SpgemmOptions& opts, DistCSR& A, DistCSR& B)
         fflush(stdout);
     }
 
+    char tmpstr[100];
+    sprintf(tmpstr, "[process %d]", rank);
+
+    TIMER_PRINT_WPREFIX_STR(symbolic,tmpstr);
+    TIMER_PRINT_WPREFIX_STR(task_queue,tmpstr);
+    TIMER_PRINT_WPREFIX_STR(numeric,tmpstr);
+    TIMER_PRINT_WPREFIX_STR(merge,tmpstr);
 
     // convert to CSR, return
     return DistCSR();

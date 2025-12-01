@@ -28,6 +28,7 @@
 #include <ccutils/cuda/cuda_utils.hpp>
 #include <ccutils/colors.h>
 #include <ccutils/mpi/mpi_macros.h>
+#include <ccutils/timers.h>
 
 
 #include <mmio/mmio.h>

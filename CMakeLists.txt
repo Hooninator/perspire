@@ -70,3 +70,17 @@ set_target_properties(main PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 target_link_libraries(main PUBLIC perspire)
 
 
+# cuSPARSE driver executable
+add_executable(cusparse_driver
+               src/cusparse_driver.cu)
+set_target_properties(cusparse_driver PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+target_link_libraries(cusparse_driver PUBLIC
+                      nvshmem::nvshmem_host
+                      nvshmem::nvshmem_device
+                      CUDA::cusparse
+                      CUDA::cudart
+                      dmmio
+                      ccutils::ccutils
+                      ccutils::ccutils_cuda)
+
+
