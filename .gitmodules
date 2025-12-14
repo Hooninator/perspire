@@ -1,6 +1,6 @@
 [submodule "ccutils"]
 	path = ccutils
-	url = ./ccutils/
+	url = https://github.com/ThomasPasquali/ccutils.git
 [submodule "distributed_mmio"]
 	path = distributed_mmio
-	url = ./distributed_mmio/
+	url = https://github.com/HicrestLaboratory/distributed_mmio.git
